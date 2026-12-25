@@ -23,6 +23,19 @@ import {
 // Matches the file open and close animations in the component styles
 const FILE_ANIMATION_MS = 200;
 
+const MAX_HIGHLIGHT_BYTES = 128 * 1024;
+const MAX_HIGHLIGHT_LINES = 1000;
+
+function canHighlight(text: string, bytes: number): boolean {
+  if (bytes > MAX_HIGHLIGHT_BYTES) {
+    return false;
+  }
+
+  // Ignore the final line ending and stop counting once the preview is too large.
+  const lines = text.replace(/(?:\r\n?|\n)$/, '').split(/\r\n?|\n/, MAX_HIGHLIGHT_LINES + 1);
+  return lines.length <= MAX_HIGHLIGHT_LINES;
+}
+
 /**
  * A file from the submission zip, shown as one card in the stack.
  */
@@ -33,6 +46,7 @@ interface SubmissionFileCard {
   sizeLabel: string;
   // Highlighted html for each line of a code or text file
   codeLines: string[] | null;
+  largeText: boolean;
   loadFailed: boolean;
   // Shown when the requirement name has no extension, or a different one
   uploadedExtension: string | null;
@@ -66,6 +80,15 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
   // Bumped to cancel a card scroll in progress
   private scrollRun = 0;
   public errorMessage: string | null = null;
+  public readonly largeTextOptions = {
+    readOnly: true,
+    language: 'plaintext',
+    minimap: {enabled: false},
+    folding: false,
+    wordWrap: 'off',
+    scrollBeyondLastLine: false,
+    mouseWheelZoom: false,
+  };
 
   constructor(private readonly host: ElementRef<HTMLElement>) {}
 
@@ -78,6 +101,7 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
   }
 
   public ngOnDestroy(): void {
+    this.archiveFile = null;
     this.clearCards();
   }
 
@@ -160,7 +184,7 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
       !!header &&
       header.getBoundingClientRect().top - section.getBoundingClientRect().top > 1;
 
-    card.expanded = !card.expanded;
+    this.setExpanded(card, !card.expanded);
 
     // Bring the header to the top when opening, or when closing a stuck header
     if (card.expanded || headerWasStuck) {
@@ -170,7 +194,14 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
 
   public setAllExpanded(expanded: boolean): void {
     for (const card of this.cards) {
-      card.expanded = expanded;
+      this.setExpanded(card, expanded);
+    }
+  }
+
+  private setExpanded(card: SubmissionFileCard, expanded: boolean): void {
+    card.expanded = expanded;
+    if (expanded && !card.entry.isLoaded && !card.entry.isLoading) {
+      void this.loadCard(card);
     }
   }
 
@@ -182,7 +213,7 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
     }
 
     this.cards[index].expanded = false;
-    this.cards[target].expanded = true;
+    this.setExpanded(this.cards[target], true);
     this.scrollToCard(target);
   }
 
@@ -192,7 +223,7 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
       return;
     }
 
-    this.cards.forEach((card, i) => (card.expanded = i === index));
+    this.cards.forEach((card, i) => this.setExpanded(card, i === index));
     this.scrollToCard(index);
   }
 
@@ -267,11 +298,16 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
     }
   }
 
-  public downloadFile(card: SubmissionFileCard, event?: Event): void {
+  public async downloadFile(card: SubmissionFileCard, event?: Event): Promise<void> {
     event?.stopPropagation();
 
-    const blob = card.entry.blob;
-    if (!blob) {
+    // A download from a collapsed card doesn't need a preview.
+    let blob: Blob;
+    try {
+      blob = card.entry.blob ?? (await card.entry.zipObject.async('blob'));
+    } catch {
+      card.loadFailed = true;
+      card.expanded = true;
       return;
     }
 
@@ -286,11 +322,17 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
   }
 
   // Opens a PDF in a new tab, in the browser's own viewer (zoom, search, print)
-  public openInBrowserViewer(card: SubmissionFileCard, event: Event): void {
+  public async openInBrowserViewer(card: SubmissionFileCard, event: Event): Promise<void> {
     event.stopPropagation();
 
+    if (!card.entry.isLoaded) {
+      await this.loadCard(card);
+      if (card.loadFailed) {
+        card.expanded = true;
+      }
+    }
     const pdfUrl = card.entry.blobUrl;
-    if (pdfUrl) {
+    if (card.entry.kind === 'pdf' && pdfUrl) {
       window.open(pdfUrl, '_blank');
     }
   }
@@ -300,6 +342,7 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
 
     this.clearCards();
     this.errorMessage = null;
+    this.isLoading = false;
 
     if (!requestedArchive) {
       return;
@@ -325,15 +368,11 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
           expanded: false,
           sizeLabel: '',
           codeLines: null,
+          largeText: false,
           loadFailed: false,
           uploadedExtension: null,
           extensionDiffers: false,
         });
-      }
-
-      // A single file is opened straight away, to save a click
-      if (cards.length === 1) {
-        cards[0].expanded = true;
       }
 
       if (requestedArchive !== this.archiveFile) {
@@ -345,35 +384,44 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
 
       if (cards.length === 0) {
         this.errorMessage = 'This submission does not contain any files.';
+      } else if (cards.length === 1) {
+        this.setExpanded(cards[0], true);
       }
     } catch {
-      this.errorMessage = 'Unable to read the submitted files.';
+      if (requestedArchive === this.archiveFile) {
+        this.errorMessage = 'Unable to read the submitted files.';
+      }
     } finally {
       if (requestedArchive === this.archiveFile) {
         this.isLoading = false;
       }
-    }
-
-    for (const card of this.cards) {
-      if (requestedArchive !== this.archiveFile) {
-        return;
-      }
-      await this.loadCard(card);
     }
   }
 
   private async loadCard(card: SubmissionFileCard): Promise<void> {
     const entry = card.entry;
     entry.isLoading = true;
+    card.loadFailed = false;
 
     try {
       const data = await entry.zipObject.async('uint8array');
+      if (!this.cards.includes(card)) {
+        return;
+      }
       const classification = classifyArchiveFile(entry.path, data);
-      Object.assign(entry, createArchiveFileEntry(entry, classification, data));
       card.sizeLabel = this.formatSize(data.length);
-
-      if (isArchiveCodeOrTextFile(entry)) {
-        card.codeLines = await this.highlightLines(entry.textContent ?? '', entry.language);
+      if (isArchiveCodeOrTextFile(classification)) {
+        const text = classification.textContent ?? '';
+        // colorize builds HTML for the entire file. The read-only editor
+        // renders only visible rows and still supports searching the full text.
+        card.largeText = !canHighlight(text, data.byteLength);
+        if (!card.largeText) {
+          card.codeLines = await this.highlightLines(text, classification.language);
+        }
+        // Keep only the preview text. Downloads can still use the original ZIP entry.
+        Object.assign(entry, classification, {isLoaded: true, isLoading: false});
+      } else {
+        Object.assign(entry, createArchiveFileEntry(entry, classification, data));
       }
     } catch {
       entry.isLoading = false;
@@ -405,9 +453,22 @@ export class SubmissionFileStackComponent implements OnChanges, OnDestroy {
       const name = this.uploadRequirementNames?.[requirementIndex]?.trim();
       card.requirementName = name || card.entry.name;
       // Documents are nearly always a PDF or Word file, so their extension isn't worth showing
-      const isDocument = this.uploadRequirementTypes?.[requirementIndex] === 'document';
+      const type = this.uploadRequirementTypes?.[requirementIndex];
+      const isDocument = type === 'document';
       const required = name?.match(/\.[a-z0-9]{1,8}$/i)?.[0].toLowerCase();
       const uploaded = card.entry.name.match(/\.[^./]+$/)?.[0].toLowerCase();
+      // Show the appropriate header before extraction. loadCard verifies the actual type.
+      if (!card.entry.isLoaded) {
+        if (uploaded === '.pdf') {
+          card.entry.kind = 'pdf';
+        } else if (uploaded === '.docx') {
+          card.entry.kind = 'docx';
+        } else if (uploaded === '.ipynb') {
+          card.entry.kind = 'notebook';
+        } else if (type === 'code' || type === 'image') {
+          card.entry.kind = type;
+        }
+      }
       const matches = isDocument || uploaded === required;
       card.extensionDiffers = !!required && !matches;
       card.uploadedExtension = matches ? null : (uploaded ?? (required ? 'no extension' : null));

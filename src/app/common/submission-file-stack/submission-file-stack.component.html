@@ -99,7 +99,7 @@
               class="flex! size-8! shrink-0 items-center justify-center p-0!"
               mat-icon-button
               matTooltip="Open in browser viewer"
-              [disabled]="!card.entry.blob"
+              [disabled]="card.entry.isLoading"
               (click)="openInBrowserViewer(card, $event)"
             >
               <mat-icon class="size-5! text-[20px]! leading-5!">open_in_new</mat-icon>
@@ -132,7 +132,6 @@
             class="flex! size-8! shrink-0 items-center justify-center p-0!"
             mat-icon-button
             matTooltip="Download"
-            [disabled]="!card.entry.blob"
             (click)="downloadFile(card, $event)"
           >
             <mat-icon class="size-5! text-[20px]! leading-5!">download</mat-icon>
@@ -159,6 +158,12 @@
                   <mat-spinner diameter="20" strokeWidth="2"></mat-spinner>
                   <span>Loading {{ card.entry.name }}...</span>
                 </div>
+              } @else if (card.largeText) {
+                <f-monaco-editor
+                  class="block h-(--file-body-height)"
+                  [ngModel]="card.entry.textContent"
+                  [options]="largeTextOptions"
+                ></f-monaco-editor>
               } @else if (card.codeLines) {
                 <div
                   class="max-h-(--file-body-height) overflow-auto py-1 font-mono text-xs leading-5"
